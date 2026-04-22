@@ -1,0 +1,191 @@
+#!/bin/bash
+
+# Default values
+default_branch="5.x"
+tag_pattern="5.*"
+no_fetch=false
+plain=false
+excluded_branches=()
+
+# Colour codes
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[0;33m'
+CYAN='\033[0;36m'
+BOLD='\033[1m'
+DIM='\033[2m'
+NC='\033[0m' # No Color
+
+usage() {
+  echo "Usage: $0 [-b default_branch] [-t tag_pattern] [-e branch] [--no-fetch] [--plain] [--help]"
+  echo "  -b default_branch   Override the default branch (default: $default_branch)"
+  echo "  -t tag_pattern      Override the version tag pattern (default: $tag_pattern)"
+  echo "  -e branch           Exclude a branch from the check (can be repeated)"
+  echo "  --no-fetch          Skip git fetch --tags"
+  echo "  --plain             Plain output with no colour or emoji (for CI/scripts)"
+  echo "  -h, --help          Show this help message"
+  exit 1
+}
+
+# Check for long flags manually before getopts
+for arg in "$@"; do
+  case "$arg" in
+    --help) usage ;;
+    --no-fetch) no_fetch=true ;;
+    --plain) plain=true ;;
+  esac
+done
+
+# Parse short options
+while getopts "b:t:e:h" opt; do
+  case $opt in
+    b) default_branch="$OPTARG" ;;
+    t) tag_pattern="$OPTARG" ;;
+    e) excluded_branches+=("$OPTARG") ;;
+    h) usage ;;
+    *) usage ;;
+  esac
+done
+
+# Helper: suppress colour/emoji in plain mode
+fmt_color() { $plain && echo -n "" || echo -n "$1"; }
+fmt_check() { $plain && echo -n "[OK]" || echo -n "$(fmt_color "$GREEN")✓$(fmt_color "$NC")"; }
+fmt_cross() { $plain && echo -n "[!!]" || echo -n "$(fmt_color "$RED")✗$(fmt_color "$NC")"; }
+fmt_warn()  { $plain && echo -n "[--]" || echo -n "$(fmt_color "$YELLOW")~$(fmt_color "$NC")"; }
+
+# Fetch tags
+if $no_fetch; then
+  $plain || echo -e "${DIM}Skipping tag fetch.${NC}"
+else
+  $plain || echo -e "${DIM}Fetching tags...${NC}"
+  git fetch --tags 2>/dev/null
+fi
+
+# Gather repo info
+repo_root=$(git rev-parse --show-toplevel 2>/dev/null)
+repo_name=$(basename "$repo_root")
+
+# Try to derive full org/repo and URL from remote origin
+remote_url=$(git remote get-url origin 2>/dev/null)
+if [ -n "$remote_url" ]; then
+  # Normalise SSH (git@github.com:org/repo.git) and HTTPS forms
+  repo_slug=$(echo "$remote_url" | sed -E 's|git@([^:]+):|https://\1/|; s|\.git$||')
+  repo_display=$(echo "$repo_slug" | sed -E 's|https://[^/]+/||')
+else
+  repo_slug=""
+  repo_display="$repo_name"
+fi
+
+if ! $plain; then
+  echo ""
+  echo -e "${BOLD}Repository:${NC} $repo_display${repo_slug:+ ${DIM}(${repo_slug})${NC}}"
+  echo -e "${BOLD}Default branch:${NC} $default_branch  ${BOLD}Tag pattern:${NC} $tag_pattern"
+  echo ""
+else
+  echo "Repository: $repo_display${repo_slug:+ ($repo_slug)}"
+  echo "Default branch: $default_branch  Tag pattern: $tag_pattern"
+  echo ""
+fi
+
+branches=$(git branch --format='%(refname:short)' | sort)
+
+# Calculate max branch name length for column alignment
+max_len=0
+for branch in $branches; do
+  len=${#branch}
+  (( len > max_len )) && max_len=$len
+done
+
+# Collect branches into groups
+tagged_lines=()
+untagged_lines=()
+unmerged_lines=()
+
+for branch in $branches; do
+  # Skip the default branch — comparing it against itself is meaningless
+  [ "$branch" = "$default_branch" ] && continue
+
+  # Skip any explicitly excluded branches
+  for excluded in "${excluded_branches[@]}"; do
+    [ "$branch" = "$excluded" ] && continue 2
+  done
+
+  recent_commit=$(git rev-parse "$branch")
+  commit_date=$(git log -1 --format="%cr" "$branch")
+  commit_author=$(git log -1 --format="%an" "$branch")
+
+  # Flag branches with no remote tracking branch
+  remote_ref=$(git config "branch.$branch.remote" 2>/dev/null)
+  if [ -z "$remote_ref" ]; then
+    local_only_plain=" [local only]"
+    local_only_fmt=" ${YELLOW}[local only]${NC}"
+  else
+    local_only_plain=""
+    local_only_fmt=""
+  fi
+
+  meta=$( $plain \
+    && echo "  last commit: $commit_date by $commit_author$local_only_plain" \
+    || echo -e "  ${DIM}$commit_date by $commit_author${NC}$local_only_fmt" )
+
+  # Pad branch name for alignment
+  printf -v padded_branch "%-${max_len}s" "$branch"
+
+  if git merge-base --is-ancestor "$recent_commit" "$default_branch" 2>/dev/null; then
+    tags=$(git tag --merged "$default_branch" --list "$tag_pattern" --contains "$recent_commit" 2>/dev/null | sort -V)
+
+    if [ -n "$tags" ]; then
+      first_tag=$(echo "$tags" | head -n1)
+      last_tag=$(echo "$tags" | tail -n1)
+      [ "$first_tag" = "$last_tag" ] && tag_range="$first_tag" || tag_range="$first_tag … $last_tag"
+
+      if $plain; then
+        tagged_lines+=("$(fmt_check) $padded_branch  $tag_range\n$meta")
+      else
+        tagged_lines+=("$(fmt_check) ${BOLD}${padded_branch}${NC}  $(fmt_color "$GREEN")${tag_range}$(fmt_color "$NC")\n${meta}")
+      fi
+    else
+      if $plain; then
+        untagged_lines+=("$(fmt_cross) $padded_branch  Not included in any version tag\n$meta")
+      else
+        untagged_lines+=("$(fmt_cross) ${BOLD}${padded_branch}${NC}  $(fmt_color "$YELLOW")Not included in any version tag$(fmt_color "$NC")\n${meta}")
+      fi
+    fi
+  else
+    if $plain; then
+      unmerged_lines+=("$(fmt_cross) $padded_branch  Not merged into $default_branch\n$meta")
+    else
+      unmerged_lines+=("$(fmt_cross) ${BOLD}${padded_branch}${NC}  $(fmt_color "$RED")Not merged into $default_branch$(fmt_color "$NC")\n${meta}")
+    fi
+  fi
+done
+
+# Print grouped sections
+print_section() {
+  local title="$1"
+  shift
+  local lines=("$@")
+  if [ ${#lines[@]} -gt 0 ]; then
+    if $plain; then
+      echo "=== $title ==="
+    else
+      echo -e "${BOLD}${CYAN}── $title $(printf '%.0s─' {1..40})${NC}"
+    fi
+    for line in "${lines[@]}"; do
+      echo -e "$line"
+    done
+    echo ""
+  fi
+}
+
+print_section "Merged & Tagged (${#tagged_lines[@]})" "${tagged_lines[@]}"
+print_section "Merged but Untagged (${#untagged_lines[@]})" "${untagged_lines[@]}"
+print_section "Not Merged (${#unmerged_lines[@]})" "${unmerged_lines[@]}"
+
+# Summary
+total=$(( ${#tagged_lines[@]} + ${#untagged_lines[@]} + ${#unmerged_lines[@]} ))
+if $plain; then
+  echo "Summary: $total branches — ${#tagged_lines[@]} merged & tagged, ${#untagged_lines[@]} merged but untagged, ${#unmerged_lines[@]} not merged"
+else
+  echo -e "${BOLD}Summary:${NC} $total branches — $(fmt_color "$GREEN")${#tagged_lines[@]} merged & tagged${NC}, $(fmt_color "$YELLOW")${#untagged_lines[@]} merged but untagged${NC}, $(fmt_color "$RED")${#unmerged_lines[@]} not merged${NC}"
+fi
